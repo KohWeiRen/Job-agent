@@ -1,0 +1,67 @@
+name: job_agent
+
+# Three services, started together with:   docker compose up -d --build
+#   postgres  the database (postings, and the paused resume reviews)
+#   bot       the Telegram bot, always running
+#   monitor   fetches, assesses and drafts every MONITOR_EVERY_HOURS hours
+# Settings and secrets come from .env next to this file (never baked into the image).
+
+# Docker keeps container logs forever by default, and the monitor prints a line per posting.
+# Cap them: each container keeps at most 3 files of 5 MB, deleting the oldest.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "3"
+
+x-app: &app                      # shared settings for bot and monitor ("x-" = a reusable block)
+  build: .
+  image: job-agent:latest
+  env_file: .env
+  environment:
+    # Inside Docker the database is the "postgres" service, not 127.0.0.1, so this
+    # replaces the DATABASE_URL from .env. The password must be URL-safe (letters, digits, . _ ~ -).
+    DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/database"
+  volumes:
+    - ./evidence:/app/evidence   # your private profile: read, and refreshed by the profile sync
+    - ./resumes:/app/resumes     # every resume draft (.md and .pdf)
+  depends_on:
+    postgres:
+      condition: service_healthy # wait until the database accepts connections
+  restart: unless-stopped        # start again after a crash or a reboot
+  logging: *logging
+
+services:
+  postgres:
+    image: postgres:19               # downloaded automatically on the first `up`; nothing to install
+    environment:
+      POSTGRES_DB: database
+      POSTGRES_USER: "${POSTGRES_USER:?Set POSTGRES_USER in the project .env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the project .env}"
+    ports:
+      # Only for running the app outside Docker (uv run job-agent ...) on this machine; the
+      # containers talk over Docker's own network. Localhost only, so nothing outside can reach it.
+      # Change POSTGRES_PORT in .env if another database on this machine already uses 5432.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"'
+      interval: 2s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    logging: *logging
+
+  bot:
+    <<: *app
+    command: ["job-agent", "bot"]
+
+  monitor:
+    <<: *app
+    command: ["job-agent", "monitor", "--every-hours", "${MONITOR_EVERY_HOURS:-6}"]
+
+volumes:
+  postgres_data:

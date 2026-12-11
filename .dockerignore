@@ -1,0 +1,25 @@
+# Files Docker must never copy into the image. The image holds code only:
+# secrets come from .env at run time, and private data is mounted as folders.
+
+# Secrets and private data
+.env
+.env.*
+!.env.example
+evidence/
+resumes/
+HANDOVER.md
+
+# Git, tools and caches
+.git
+.github
+.venv
+**/__pycache__
+.pytest_cache
+.ruff_cache
+graphify-out
+
+# Not needed to run the app
+tests
+architecture.md
+compose.yml
+Dockerfile

@@ -1,0 +1,39 @@
+[project]
+name = "agents-2-lang"
+version = "0.1.0"
+description = "Self-hosted job-search assistant: finds jobs, assesses fit, drafts resumes for review on Telegram."
+readme = "README.md"
+authors = [
+    { name = "stephenkwr", email = "95675560+KohWeiRen@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "langchain>=1.5.2",
+    "langchain-openai>=1.8.8",
+    "langgraph>=1.2.24",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "markdown-pdf>=1.15",
+    "openai>=3.66.0",
+    "psycopg[binary,pool]>=3.3.9",
+    "pydantic>=2.14.4",
+    "pymupdf>=2.2",
+    "python-dotenv>=1.2.4",
+    "python-telegram-bot>=22.8",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+job-agent = "lang_agent.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "lang_agent"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

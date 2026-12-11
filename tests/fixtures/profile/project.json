@@ -1,0 +1,7 @@
+{
+  "id": "portfolio-tracker",
+  "kind": "project",
+  "name": "Portfolio Tracker",
+  "description": "Built a Python CLI that validates and imports project records from JSON.",
+  "project_url": "https://github.com/example/portfolio-tracker"
+}

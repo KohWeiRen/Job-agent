@@ -1,0 +1,42 @@
+# What git must never push. The rule of thumb: code and synthetic test data go to GitHub;
+# secrets, your personal data and generated files stay on your machine.
+
+# --- Secrets ---
+# .env holds the database password, the OpenCode API key and the Telegram bot token.
+.env
+*.env
+.env.*
+!.env.example
+
+# --- Your personal data ---
+# Profile evidence: LinkedIn export, GitHub snapshot, contact.json (name, phone, email).
+evidence/
+# Every resume draft (.md and .pdf) the app writes.
+resumes/
+# Database dumps made with pg_dump (see README); they hold every posting and review.
+*.sql
+!src/lang_agent/infrastructure/schema.sql
+*.dump
+# Private session handover notes.
+HANDOVER.md
+
+# --- Generated: rebuilt by tools, never edited by hand ---
+# graphify's knowledge graph of this folder. It can quote local files, so keep it private.
+graphify-out/
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+
+# --- Editor and OS clutter ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
