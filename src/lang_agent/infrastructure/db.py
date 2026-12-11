@@ -26,9 +26,14 @@ def open_postgres_checkpointer() -> AbstractContextManager[PostgresSaver]:
     return PostgresSaver.from_conn_string(_database_url())
 
 
+# Seconds to wait for Postgres to accept a connection. Generous, because a small server that is
+# busy assessing hundreds of postings can be slow to answer; a connection error is raised after it.
+CONNECT_TIMEOUT = 30
+
+
 def open_connection() -> psycopg.Connection:
     """Open a connection for the app's own tables. Use it in a with block: it commits on exit."""
-    return psycopg.connect(_database_url(), connect_timeout=5)
+    return psycopg.connect(_database_url(), connect_timeout=CONNECT_TIMEOUT)
 
 
 def setup_database() -> None:

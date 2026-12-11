@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Callable
 
+import psycopg
+
 from ..delivery.telegram import send_text
 from ..infrastructure.chat_models import create_chat_model
 from ..infrastructure.config import DEFAULT_EVIDENCE_DIR
@@ -80,6 +82,19 @@ def find_unfinished_work() -> tuple[list[Posting], list[tuple[Posting, object, s
                  if status != "shortlisted" and a is not None and should_draft(a)
                  and needs_finishing(status, next_step(p.identity))]
     return to_assess, to_finish
+
+
+def save_assessment(posting: Posting, assessment) -> bool:
+    """Save one assessment. A failure (the database didn't answer in time) skips only this posting:
+    it stays "shortlisted", so the next run assesses it again. True if saved."""
+    try:
+        with open_connection() as connection:
+            update_posting_assessment(connection=connection, identity=posting.identity,
+                                      status="assessed", assessment=assessment)
+        return True
+    except psycopg.Error as e:
+        print(f"Could not save the assessment of {posting.identity}; the next run retries it: {e!r}")
+        return False
 
 
 def sync_profile_safely(model) -> None:
@@ -163,10 +178,8 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
                f"Assessing {len(to_assess)} now; this takes about 10 seconds per posting.")
         every = max(PROGRESS_EVERY, len(to_assess) // PROGRESS_MESSAGES)
         for done, (p, a) in enumerate(batch_assess(model=model, postings=to_assess, evidences=evidences), start=1):
-            if a is not None:
+            if a is not None and save_assessment(p, a):
                 assessed.append((p, a))
-                with open_connection() as connection:
-                    update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
             if done % every == 0 and done < len(to_assess):
                 notify(f"Assessed {done} of {len(to_assess)}...")
     summary.assessed = len(assessed)

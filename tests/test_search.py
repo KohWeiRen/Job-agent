@@ -233,3 +233,19 @@ def test_every_board_in_the_lists_becomes_a_feed():
                           + len(boards.MCF_SEARCHES))
     assert len(set(names)) == len(names)                   # no board listed twice
     assert "greenhouse/govtech" in names and "mycareersfuture/software engineer" in names
+
+
+def test_a_failed_save_skips_only_that_posting(monkeypatch):
+    import psycopg
+    fake = FakeMonitor(monkeypatch, [(9, "apply"), (8, "apply")])
+
+    def save(posting, assessment):
+        if posting.title == "Job 0":
+            raise psycopg.errors.ConnectionTimeout("connection timeout expired")
+    monkeypatch.setattr(monitor, "update_posting_assessment",
+                        lambda connection, identity, status, assessment: save(SimpleNamespace(title=f"Job {identity.split(':')[1]}"), assessment))
+
+    summary = monitor.run_monitor()
+
+    assert summary.assessed == 1                            # Job 0 stays shortlisted for the next run
+    assert fake.drafted == ["Job 1"]
