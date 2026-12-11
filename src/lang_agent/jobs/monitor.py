@@ -1,9 +1,10 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 import requests
 
-from ..delivery.telegram import format_text, send_text
+from ..delivery.telegram import send_text
 from ..infrastructure.chat_models import create_chat_model
 from ..infrastructure.config import DEFAULT_EVIDENCE_DIR
 from ..infrastructure.db import open_connection, setup_database
@@ -13,7 +14,7 @@ from .assessment import batch_assess
 from .job_feeds import fetch_greenhouse
 from .postings import Posting
 from .preferences import passes_filter
-from .review_runner import DRAFT_MODEL_TIMEOUT, MAX_DRAFTS_PER_RUN, make_review_context, should_draft, start_review
+from .review_runner import DRAFT_MODEL_TIMEOUT, DRAFT_WORKERS, make_review_context, should_draft, start_review
 from .store import insert_into_postings, update_posting_assessment, update_posting_status
 
 boards = ["Stripe", "Vercel", "GitLab", "GovTech"]
@@ -48,9 +49,37 @@ def sync_profile_safely(model) -> None:
         print(f"Profile sync failed, using the evidence already saved: {e!r}")
 
 
-def run_monitor() -> None:
+PROGRESS_EVERY = 25  # during a long assessment, send "Assessed N of M" every this many postings
+
+
+@dataclass
+class MonitorSummary:
+    """What one monitor run did. The bot's /search turns it into its final reply."""
+    fetched: int = 0         # postings on the job boards
+    new: int = 0             # not seen in any earlier run
+    shortlisted: int = 0     # passed the free filter
+    assessed: int = 0        # scored by the model
+    worth_applying: int = 0  # verdict apply or maybe, and eligible
+    drafted: int = 0         # resumes drafted and sent for review
+
+
+def notify(text: str) -> None:
+    """Print a progress line and send it to Telegram. Never raises: a progress message is not worth a failed run."""
+    print(text)
+    try:
+        send_text(text)
+    except Exception as e:
+        print(f"Could not send progress message: {e!r}")
+
+
+def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
     """One monitor run: set up the database, refresh your profile, fetch new postings,
-    assess them, alert you, and draft resumes for the best ones."""
+    assess them, and draft a resume for every one worth applying to.
+
+    Progress goes to Telegram as it happens. A scheduled run with nothing new stays silent;
+    /search passes quiet_when_nothing_new=False so you always get an answer.
+    """
+    summary = MonitorSummary()
     setup_database()
 
     # Resume drafts are long model calls, so this model gets a longer timeout than the default.
@@ -58,11 +87,10 @@ def run_monitor() -> None:
     sync_profile_safely(model)  # so a project you just pushed to GitHub is used in this run
     evidences = load_profile(DEFAULT_EVIDENCE_DIR)
     review_context = make_review_context(model, evidences)  # reads evidence/contact.json now, before any work
-    
+
     postings = fetch_postings()
     with open_connection() as connection:
         shortlisted = []
-        assessed = []
         new_postings = [p for p in postings if insert_into_postings(connection, p)]
         for p in new_postings:
             if passes_filter(p):
@@ -70,53 +98,79 @@ def run_monitor() -> None:
                 update_posting_status(connection=connection, identity=p.identity, status="shortlisted")
             else:
                 update_posting_status(connection=connection, identity=p.identity, status="rejected")
-        
-    for p, a in batch_assess(model=model, postings=shortlisted, evidences=evidences):
-        if a is None:
-            continue
-        assessed.append((p, a))
-        with open_connection() as connection:
-            update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
+    summary.fetched, summary.new, summary.shortlisted = len(postings), len(new_postings), len(shortlisted)
 
-    # Worth applying to (should_draft holds even if the model forgets that eligibility "no" means skip),
-    # best score first. The top MAX_DRAFTS_PER_RUN get a resume; the rest get a text alert only.
-    eligible = sorted([(p, a) for p, a in assessed if should_draft(a)], key=lambda pa: pa[1].score, reverse=True)
-    to_draft, alert_only = eligible[:MAX_DRAFTS_PER_RUN], eligible[MAX_DRAFTS_PER_RUN:]
+    if not shortlisted:
+        if not quiet_when_nothing_new:
+            notify(f"Search done: {len(new_postings)} new postings, none passed the filter.")
+        print(f"0 shortlisted, {len(new_postings)} new of {len(postings)} postings")
+        return summary
 
-    # Jobs that get a resume don't get a separate alert: their review message already has
-    # the same details (score, verdict, link, eligibility, why, gaps) right above the PDF.
-    for p, a in alert_only:
-        try:
-            send_text(format_text(p, a))
-        except Exception as e:
-            print(f"Could not send alert for {p.identity}: {e}")
+    notify(f"Searching: {len(new_postings)} new postings, {len(shortlisted)} passed the filter. "
+           "Assessing them now; this takes about 10 seconds per posting.")
 
-    # Each one is drafted, sent to Telegram (details + PDF with Approve / Request changes / Decline),
-    # and then paused in Postgres until you tap a button (the bot handles the tap).
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    assessed = []
+    for done, (p, a) in enumerate(batch_assess(model=model, postings=shortlisted, evidences=evidences), start=1):
+        if a is not None:
+            assessed.append((p, a))
+            with open_connection() as connection:
+                update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
+        if done % PROGRESS_EVERY == 0 and done < len(shortlisted):
+            notify(f"Assessed {done} of {len(shortlisted)}...")
+    summary.assessed = len(assessed)
+
+    # Every job worth applying to gets a resume: verdict apply or maybe, and not ineligible
+    # (should_draft holds even if the model forgets that eligibility "no" means skip). Best score first.
+    to_draft = sorted([(p, a) for p, a in assessed if should_draft(a)], key=lambda pa: pa[1].score, reverse=True)
+    summary.worth_applying = len(to_draft)
+    apply_count = sum(a.verdict == "apply" for _, a in to_draft)
+
+    if not to_draft:
+        notify(f"Search done: assessed {len(assessed)}, none worth applying to.")
+        return summary
+
+    minutes = round(len(to_draft) * 3 / DRAFT_WORKERS)  # about 3 minutes per resume
+    notify(f"Assessed {len(assessed)}: {apply_count} apply, {len(to_draft) - apply_count} maybe. "
+           f"Drafting {len(to_draft)} resumes, {DRAFT_WORKERS} at a time (about {minutes} minutes); "
+           "each arrives with its buttons when ready.")
+
+    # DRAFT_WORKERS at a time is the rate limit: enough to make progress, few enough not to
+    # flood the model provider or Telegram. Each draft is sent with Approve / Request changes /
+    # Decline, then paused in Postgres until you tap a button (the bot handles the tap).
+    with ThreadPoolExecutor(max_workers=DRAFT_WORKERS) as pool:
         started = list(pool.map(lambda pa: try_start_review(review_context, *pa), to_draft))
+    summary.drafted = sum(started)
+
+    failed = [p.title for (p, _), ok in zip(to_draft, started) if not ok]
+    notify(f"Search done: {summary.drafted} of {len(to_draft)} resumes sent for review."
+           + (f" Failed: {'; '.join(failed)}. Paste those jobs into the chat to try again." if failed else ""))
 
     for p, a in assessed:
         print(f"{p.company:10} | {p.title[:50]:50} | {p.location} | {a.score} | {a.verdict}")
-    print(f"{len(shortlisted)} shortlisted, {len(new_postings)} new of {len(postings)} postings")
-    print(f"{sum(started)} of {len(to_draft)} resumes drafted and sent for review")
+    return summary
 
+
+RETRY_AFTER_FAILURE_MINUTES = 15  # a failed run is retried this soon, not a whole schedule later
 
 
 def run_monitor_every(hours: float) -> None:
     """Run the monitor, wait `hours`, run it again, forever. For the Docker monitor container.
 
     A failed run (no network, model down) is printed and the loop carries on, so one bad
-    run never stops the schedule. Ctrl-C or `docker compose stop` ends it.
+    run never stops the schedule. It is retried after RETRY_AFTER_FAILURE_MINUTES (or `hours`,
+    if that is sooner) instead of waiting the full schedule.
+    Ctrl-C or `docker compose stop` ends it.
     """
     while True:
         try:
             run_monitor()
+            wait_hours = hours
         except Exception as e:
             print(f"Monitor run failed: {e!r}")
-        print(f"Next monitor run in {hours:g} hours")
-        time.sleep(hours * 3600)
-
+            wait_hours = min(hours, RETRY_AFTER_FAILURE_MINUTES / 60)
+        print(f"Next monitor run in {wait_hours * 60:g} minutes" if wait_hours < 1
+              else f"Next monitor run in {wait_hours:g} hours")
+        time.sleep(wait_hours * 3600)
 
 if __name__ == "__main__":
     run_monitor()

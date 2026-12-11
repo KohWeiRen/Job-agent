@@ -13,15 +13,18 @@ flowchart LR
     C -- rejected --> X[Stored as rejected]
     C -- shortlisted --> D[Assess fit<br/>score, verdict, gaps]
     D --> E{Worth applying?}
-    E -- top 5 --> F[Review graph<br/>draft resume, ask you]
-    E -- the rest --> G[Telegram alert]
+    E -- apply or maybe --> F[Review graph<br/>draft resume, ask you]
+    E -- skip --> G[Stored as assessed]
     P[You paste a job<br/>into Telegram] --> D
+    S[/search in Telegram/] --> A
 ```
 
-1. **Monitor** (every few hours): syncs your profile from GitHub, fetches postings, skips ones already seen, and rejects obvious mismatches with a cheap rule-based filter before any model call.
+1. **Monitor** (every few hours, or now with `/search` in the bot): syncs your profile from GitHub, fetches postings, skips ones already seen, and rejects obvious mismatches with a cheap rule-based filter before any model call.
 2. **Assess**: the model scores each shortlisted posting against your evidence and returns structured JSON: eligibility to work in Singapore, a 1–10 score, a verdict, the reasons, and the gaps.
-3. **Draft and review**: for the best matches, a LangGraph workflow writes a tailored resume, sends you the PDF with the job summary and three buttons, and **pauses** until you answer, for minutes or days.
+3. **Draft and review**: for every job worth applying to (verdict apply or maybe), best score first and two at a time, a LangGraph workflow writes a tailored resume, sends you the PDF with the job summary and three buttons, and **pauses** until you answer, for minutes or days.
 4. **Paste a job** into the bot at any time to run steps 2–3 on it immediately.
+
+Each run reports its progress on Telegram: how many postings are new and passed the filter, assessment progress, how many resumes are coming, and a final summary. A scheduled run that finds nothing new stays silent.
 
 ### Grounded resumes
 
@@ -68,7 +71,7 @@ Everything runs through one command, `job-agent`:
 
 | Command | What it does |
 | --- | --- |
-| `job-agent bot` | The Telegram bot: paste a job, tap the review buttons, `/sync`, `/retry`, `/cancel`. Runs until stopped. |
+| `job-agent bot` | The Telegram bot: paste a job, tap the review buttons, `/search`, `/sync`, `/retry`, `/cancel`. Runs until stopped. |
 | `job-agent monitor` | One monitor run. With `--every-hours N` it repeats forever (this is what the Docker container runs). |
 | `job-agent sync-profile` | Refresh `evidence/` from GitHub, and from your LinkedIn export if it changed. |
 | `job-agent init-db` | Create the database tables. Optional: the bot and the monitor do it themselves. |
@@ -136,7 +139,7 @@ mkdir -p evidence resumes
 docker compose up -d --build
 ```
 
-That starts the database, the bot and the monitor. The monitor's first run starts straight away; later runs follow every `MONITOR_EVERY_HOURS` (default 6). All three restart by themselves after a crash or a reboot.
+That starts the database, the bot and the monitor. The monitor's first run starts straight away; later runs follow every `MONITOR_EVERY_HOURS` (default 6), and `/search` in the bot starts one at any time. On a new database the first run is the longest: every posting is new, so expect about 15 minutes of assessing and then roughly 3 minutes per resume, two at a time. All three restart by themselves after a crash or a reboot.
 
 > Only one copy of the bot may run at a time, because Telegram hands each message to one listener. Stop it on one machine (`docker compose down`) before starting it on another.
 

@@ -163,8 +163,8 @@ There is one entry point, `job-agent` (`lang_agent.cli:main`), with four command
 
 | Command | What it does | How it runs in deployment |
 | --- | --- | --- |
-| `job-agent bot` | The Telegram bot: assesses pasted jobs, handles Approve / Request changes / Decline, `/sync`, `/retry`, `/cancel`. | Always running. |
-| `job-agent monitor` | One run: sync the profile, fetch new postings, filter, assess, alert, draft resumes for the best few. `--every-hours N` repeats it. | The `monitor` container runs `--every-hours`, so no cron is needed. |
+| `job-agent bot` | The Telegram bot: assesses pasted jobs, handles Approve / Request changes / Decline, `/search` (a monitor run in the background), `/sync`, `/retry`, `/cancel`. | Always running. |
+| `job-agent monitor` | One run: sync the profile, fetch new postings, filter, assess, then draft a resume for every apply or maybe job, `DRAFT_WORKERS` at a time, with progress messages on Telegram. `--every-hours N` repeats it. | The `monitor` container runs `--every-hours`, so no cron is needed. |
 | `job-agent sync-profile` | Refresh `evidence/` from GitHub, and from the LinkedIn export when it changed. | By hand; the monitor and `/sync` also do it. |
 | `job-agent init-db` | Create the database tables. | Not needed: the bot and monitor create missing tables on every start. |
 

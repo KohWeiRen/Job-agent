@@ -11,6 +11,7 @@ What it handles:
 - /retry: continue a draft that failed (e.g. the model timed out).
 - /cancel: stop waiting for feedback and get the buttons back.
 - /sync: refresh your profile from GitHub (and LinkedIn) and use it from the next job on.
+- /search: run a job search now (the same as a scheduled monitor run), with progress messages.
 """
 
 import asyncio
@@ -26,6 +27,7 @@ from ..infrastructure.db import open_connection, setup_database
 from ..infrastructure.environment import get_env_variable
 from ..jobs.assessment import Assessment, assess
 from ..jobs.intake import posting_from_text
+from ..jobs.monitor import run_monitor
 from ..jobs.postings import Posting
 from ..jobs.review_runner import (DRAFT_MODEL_TIMEOUT, answer_review, make_review_context, retry_review,
                                   should_draft, start_review, waiting_review)
@@ -49,6 +51,9 @@ MIN_POSTING_LENGTH = 200
 REVISING = "revising"   # {"identity", "version"} of the draft you are writing feedback for
 FAILED = "failed"       # identity of the last run that stopped with an error, for /retry
 
+# Key in context.bot_data: True while a /search runs, so a second /search doesn't start another.
+SEARCHING = "searching"
+
 
 def build_bot() -> Application:
     if not TOKEN or not CHAT_ID:
@@ -70,6 +75,7 @@ def build_bot() -> Application:
     app.add_handler(CommandHandler("retry", retry_command, filters=OWNER_ONLY))
     app.add_handler(CommandHandler("cancel", cancel_command, filters=OWNER_ONLY))
     app.add_handler(CommandHandler("sync", sync_command, filters=OWNER_ONLY))
+    app.add_handler(CommandHandler("search", search_command, filters=OWNER_ONLY))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & OWNER_ONLY, handle_posting))
     # Button taps arrive as "callback queries", not messages. This handler has no chat filter,
     # so handle_review_button checks the chat itself.
@@ -85,7 +91,16 @@ async def error_handler(update: Optional[Update], context: ContextTypes.DEFAULT_
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "Paste a job posting and I'll assess it against your profile and draft a resume if it fits.")
+        "Paste a job posting and I'll assess it against your profile and draft a resume if it fits.\n"
+        "/search runs a job search now. /sync refreshes your profile.")
+
+
+def reload_evidence(bot_data: dict) -> int:
+    """Point the bot at the evidence files as they are now. Returns how many items there are."""
+    evidence = load_profile(DEFAULT_EVIDENCE_DIR)
+    bot_data["evidence"] = evidence                  # used to assess the next pasted job
+    bot_data["review_context"].evidence = evidence   # used by the next resume draft or revision
+    return len(evidence)
 
 
 def sync_and_reload(bot_data: dict) -> int:
@@ -94,10 +109,34 @@ def sync_and_reload(bot_data: dict) -> int:
     Blocking (network + file work), so the handler runs it in a thread.
     """
     sync_profile(bot_data["model"])
-    evidence = load_profile(DEFAULT_EVIDENCE_DIR)
-    bot_data["evidence"] = evidence                  # used to assess the next pasted job
-    bot_data["review_context"].evidence = evidence   # used by the next resume draft or revision
-    return len(evidence)
+    return reload_evidence(bot_data)
+
+
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Start a job search in the background and return at once.
+
+    The bot handles one update at a time, so awaiting a search here (up to half an hour on a
+    big run) would hold back every button tap until it finished. create_task runs it next to
+    the bot instead, and the progress messages arrive while you keep using the buttons.
+    """
+    if context.bot_data.get(SEARCHING):
+        await update.effective_message.reply_text("A search is already running; its progress messages will keep coming.")
+        return
+    context.bot_data[SEARCHING] = True
+    await update.effective_message.reply_text("Starting a search of the job boards...")
+    context.application.create_task(run_search(update, context), update=update)
+
+
+async def run_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The background part of /search: one monitor run in a thread, then the bot reloads the evidence it synced."""
+    try:
+        await asyncio.to_thread(run_monitor, quiet_when_nothing_new=False)  # sends its own progress messages
+        await asyncio.to_thread(reload_evidence, context.bot_data)          # the run synced your profile first
+    except Exception as e:
+        print(f"Search failed: {e!r}")
+        await update.effective_message.reply_text(f"Search failed: {e!r}")
+    finally:
+        context.bot_data[SEARCHING] = False
 
 
 async def sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

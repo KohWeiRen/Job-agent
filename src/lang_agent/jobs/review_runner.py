@@ -20,7 +20,7 @@ from langgraph.types import Command
 DRAFT_MODEL_TIMEOUT = 240
 # The monitor drafts at most this many resumes per run, best scores first, so a big run
 # (for example right after resetting the database) does not flood you with drafts.
-MAX_DRAFTS_PER_RUN = 5
+DRAFT_WORKERS = 2  # resumes drafted at the same time in a monitor run: the rate limit on drafting
 
 
 def should_draft(assessment: Assessment) -> bool:

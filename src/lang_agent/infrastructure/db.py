@@ -10,6 +10,9 @@ from .environment import get_env_variable
 # so running it again on a database that already has them changes nothing.
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
+# Any fixed number works: it only has to be the same in every process that runs the setup.
+SETUP_LOCK_ID = 4_105_201
+
 
 def _database_url() -> str:
     database_url = get_env_variable("DATABASE_URL")
@@ -33,8 +36,18 @@ def setup_database() -> None:
 
     The bot and the monitor both call this first, so a fresh database (a new server, a reset
     container) works without any manual init step.
+
+    They start at the same moment, so the setup is wrapped in a database lock. LangGraph's
+    setup() reads which migrations are done and then records the ones it runs; two processes
+    doing that at once on an empty database both record the same migration and the second
+    fails ("duplicate key ... checkpoint_migrations_pkey"). With the lock, the second process
+    waits, then finds everything done and changes nothing. Like a std::mutex, but across
+    processes, held by the database.
     """
-    with open_postgres_checkpointer() as checkpointer:
-        checkpointer.setup()  # LangGraph's checkpoint tables; it skips steps already done
     with open_connection() as connection:
+        # Session-level advisory lock: blocks until no other process holds SETUP_LOCK_ID, and is
+        # released automatically when this connection closes at the end of the with block.
+        connection.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK_ID,))
+        with open_postgres_checkpointer() as checkpointer:
+            checkpointer.setup()  # LangGraph's checkpoint tables; it skips steps already done
         connection.execute(SCHEMA_PATH.read_text(encoding="utf-8"))

@@ -69,5 +69,39 @@ def test_monitor_every_hours_repeats_and_survives_a_failed_run(monkeypatch, caps
         cli.main(["monitor", "--every-hours", "4"])
 
     assert runs == [1, 2]                            # ...and the second still happens
-    assert sleeps == [4 * 3600, 4 * 3600]
-    assert "Monitor run failed" in capsys.readouterr().out
+    assert sleeps == [15 * 60, 4 * 3600]             # the failed run is retried after 15 minutes
+    out = capsys.readouterr().out
+    assert "Monitor run failed" in out
+    assert "Next monitor run in 15 minutes" in out and "Next monitor run in 4 hours" in out
+
+
+def test_database_setup_runs_under_a_lock(monkeypatch):
+    """Bot and monitor start together; the lock makes the second wait instead of clashing."""
+    events = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            events.append("close (lock released)")
+
+        def execute(self, sql, params=None):
+            events.append("lock" if "pg_advisory_lock" in sql else "app tables")
+
+    class FakeCheckpointer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def setup(self):
+            events.append("langgraph tables")
+
+    monkeypatch.setattr(db, "open_connection", FakeConnection)
+    monkeypatch.setattr(db, "open_postgres_checkpointer", FakeCheckpointer)
+
+    db.setup_database()
+
+    assert events == ["lock", "langgraph tables", "app tables", "close (lock released)"]
