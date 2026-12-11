@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from lang_agent.delivery import bot, telegram
 from lang_agent.jobs.review_runner import should_draft
@@ -263,3 +264,47 @@ def test_a_tap_on_a_job_a_search_is_drafting_says_so(calls, monkeypatch):
 
     assert "A search is working on this job right now" in last_reply(query.message)
     assert bot.FAILED not in context.user_data                     # not a failure, so nothing to /retry
+
+
+
+# ---- links instead of pasted text ----
+
+def link_context(monkeypatch, posting=None, fail=False):
+    def fake_link(url):
+        if fail:
+            raise requests.HTTPError("404")
+        return posting
+    monkeypatch.setattr(bot, "posting_from_link", fake_link)
+    monkeypatch.setattr(bot, "assess_and_save", lambda model, evidence, p: ASSESSMENT)
+    context = make_context()
+    context.bot_data.update(model="model", evidence=[])
+    return context
+
+
+def test_a_link_to_a_site_without_a_job_feed_asks_for_the_text(monkeypatch):
+    context = link_context(monkeypatch, posting=None)
+
+    message = send("https://sg.jobstreet.com/job/12345678", context)
+
+    assert last_reply(message).startswith("I can't open links from sg.jobstreet.com")
+    assert "paste it here" in last_reply(message)
+
+
+def test_a_link_to_a_job_feed_is_assessed(monkeypatch):
+    drafts = []
+    context = link_context(monkeypatch, posting=POSTING)
+    monkeypatch.setattr(bot, "should_draft", lambda a: False)   # stop before drafting
+    monkeypatch.setattr(bot, "run_review_step", lambda *args: drafts.append(args))
+
+    message = send("https://jobs.lever.co/acme/0b6c7a9e-1111-2222-3333-444455556666", context)
+
+    assert any(POSTING.title in text for text, _ in message.replies)   # the assessment was sent
+    assert last_reply(message).startswith("Not drafting a resume")
+
+
+def test_a_link_to_a_job_that_was_taken_down_says_so(monkeypatch):
+    context = link_context(monkeypatch, fail=True)
+
+    message = send("https://jobs.lever.co/acme/0b6c7a9e-1111-2222-3333-444455556666", context)
+
+    assert "taken down" in last_reply(message)

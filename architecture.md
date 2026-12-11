@@ -120,8 +120,10 @@ src/
         jobs/
             __init__.py
             assessment.py
+            boards.py
             intake.py
             job_feeds.py
+            links.py
             monitor.py
             postings.py
             preferences.py
@@ -176,8 +178,10 @@ Paths in this table are relative to `src/lang_agent/`.
 | --- | --- |
 | `cli.py` | The `job-agent` command: picks the bot, a monitor run, a profile sync, or database setup. |
 | `jobs/postings.py` | The `Posting` record and its identity (`source:id`) used for duplicates and history. |
-| `jobs/intake.py` | Turn a pasted job (text or link) into a `Posting`. |
-| `jobs/job_feeds.py` | Read job boards (Greenhouse) and translate their records into postings. |
+| `jobs/intake.py` | Turn pasted job text into a `Posting` (one model call). |
+| `jobs/links.py` | Turn a job link into a `Posting` through the site's job feed (Greenhouse, Lever, Ashby, MyCareersFuture). Other sites are not opened. |
+| `jobs/boards.py` | The companies and MyCareersFuture searches the monitor reads. |
+| `jobs/job_feeds.py` | Read the job feeds (Greenhouse, Lever, Ashby, MyCareersFuture) and translate their records into postings. |
 | `jobs/preferences.py` | The cheap hard filter that rejects postings before any model call. |
 | `jobs/store.py` | Read and write the `postings` table (insert new ones, update status and assessment, find postings by status). |
 | `jobs/monitor.py` | One monitor run: pick up unfinished work from earlier runs, then profile sync, fetch, filter, assess, and a resume for every job worth applying to, with progress on Telegram. |

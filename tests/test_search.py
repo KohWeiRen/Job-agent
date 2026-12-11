@@ -212,3 +212,24 @@ def test_a_failed_search_is_reported_and_can_be_started_again(monkeypatch, conte
 
     assert message.replies[-1].startswith("Search failed: ConnectionError")
     assert context.bot_data[bot.SEARCHING] is False
+
+
+# ---- reading the job feeds ----
+
+def test_fetch_postings_reads_every_feed_skips_failures_and_keeps_each_job_once(monkeypatch):
+    def broken():
+        raise ValueError("unexpected data")
+    sources = [("a", lambda: [posting(1), posting(2)]), ("b", broken), ("c", lambda: [posting(2), posting(3)])]
+    monkeypatch.setattr(monitor, "job_sources", lambda: sources)
+
+    assert [p.title for p in monitor.fetch_postings()] == ["Job 1", "Job 2", "Job 3"]
+
+
+def test_every_board_in_the_lists_becomes_a_feed():
+    from lang_agent.jobs import boards
+    names = [name for name, _ in monitor.job_sources()]
+
+    assert len(names) == (len(boards.GREENHOUSE_BOARDS) + len(boards.LEVER_BOARDS) + len(boards.ASHBY_BOARDS)
+                          + len(boards.MCF_SEARCHES))
+    assert len(set(names)) == len(names)                   # no board listed twice
+    assert "greenhouse/govtech" in names and "mycareersfuture/software engineer" in names

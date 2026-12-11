@@ -1,7 +1,8 @@
 """The listening Telegram bot. It answers only the owner's chat (TELEGRAM_CHAT_ID).
 
 What it handles:
-- A pasted job posting: assess it, reply with the assessment, and (if it is worth applying to)
+- A pasted job posting, or a link to one on a site with a job feed (jobs/links.py): assess it,
+  reply with the assessment, and (if it is worth applying to)
   draft a resume and send it with Approve / Request changes / Decline buttons.
 - A tap on one of those buttons, on a draft from the bot or from the monitor:
     Approve -> the job is marked approved and you get the apply link.
@@ -15,6 +16,7 @@ What it handles:
 """
 
 import asyncio
+from functools import partial
 from typing import Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -27,6 +29,7 @@ from ..infrastructure.db import open_connection, setup_database
 from ..infrastructure.environment import get_env_variable
 from ..jobs.assessment import Assessment, assess
 from ..jobs.intake import posting_from_text
+from ..jobs.links import PASTE_INSTEAD, link_in, posting_from_link, site_name
 from ..jobs.monitor import run_monitor
 from ..jobs.postings import Posting
 from ..jobs.review_runner import (DRAFT_MODEL_TIMEOUT, ReviewBusy, answer_review, make_review_context,
@@ -91,7 +94,8 @@ async def error_handler(update: Optional[Update], context: ContextTypes.DEFAULT_
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "Paste a job posting and I'll assess it against your profile and draft a resume if it fits.\n"
+        "Paste a job posting, or send a Greenhouse, Lever, Ashby or MyCareersFuture link, and I'll assess it "
+        "against your profile and draft a resume if it fits.\n"
         "/search runs a job search now. /sync refreshes your profile.")
 
 
@@ -154,20 +158,28 @@ async def shutdown_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     context.application.stop_running()
 
 
-def assess_pasted_text(model, evidence, text: str, message_id: int) -> tuple[Posting, Assessment]:
-    """The whole job for one pasted posting, as plain step-by-step code (no async).
-
-    1. text -> Posting      (one model call: title, company, location, link)
-    2. Posting -> Assessment (one model call: score against the evidence)
-    3. save both to the postings table
-    """
-    posting = posting_from_text(model, text, message_id)
+def assess_and_save(model, evidence, posting: Posting) -> Assessment:
+    """Score one posting against the evidence (one model call) and save both to the postings table."""
     assessment = assess(model, posting, evidence)
     with open_connection() as connection:
         insert_into_postings(connection, posting)
         update_posting_assessment(connection=connection, identity=posting.identity,
                                   status="assessed", assessment=assessment)
-    return posting, assessment
+    return assessment
+
+
+def assess_pasted_text(model, evidence, text: str, message_id: int) -> tuple[Posting, Assessment]:
+    """A pasted posting: one model call reads title, company, location and link out of the text."""
+    posting = posting_from_text(model, text, message_id)
+    return posting, assess_and_save(model, evidence, posting)
+
+
+def assess_link(model, evidence, url: str) -> tuple[Posting, Assessment] | None:
+    """A job link: read from the site's job feed. None if the site has no feed we may read."""
+    posting = posting_from_link(url)
+    if posting is None:
+        return None
+    return posting, assess_and_save(model, evidence, posting)
 
 
 async def handle_posting(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -181,21 +193,31 @@ async def handle_posting(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await handle_feedback(message, context, revising)
         return
 
-    if len(message.text) < MIN_POSTING_LENGTH:
-        await message.reply_text("That looks too short to be a job posting. Paste the full posting text.")
+    model, evidence = context.bot_data["model"], context.bot_data["evidence"]
+    url = link_in(message.text)
+    if url:  # just a link: read the job from the site's feed
+        work = partial(assess_link, model, evidence, url)
+    elif len(message.text) < MIN_POSTING_LENGTH:
+        await message.reply_text("That looks too short to be a job posting. Paste the full posting text, "
+                                 "or send just its link.")
         return
+    else:
+        work = partial(assess_pasted_text, model, evidence, message.text, message.message_id)
 
     await message.reply_text("Assessing, this takes about a minute...")
     try:
-        # assess_pasted_text is ordinary blocking code (it waits about a minute on the model).
+        # The work is ordinary blocking code (it waits about a minute on the model).
         # to_thread runs it on a helper thread, so the bot's event loop isn't frozen meanwhile.
-        posting, assessment = await asyncio.to_thread(
-            assess_pasted_text, context.bot_data["model"], context.bot_data["evidence"],
-            message.text, message.message_id)
+        result = await asyncio.to_thread(work)
     except Exception as error:
         print(f"Could not assess message {message.message_id}: {error!r}")
-        await message.reply_text(f"Sorry, I couldn't assess that ({type(error).__name__}). Try again in a moment.")
+        hint = " The job may have been taken down." if url else " Try again in a moment."
+        await message.reply_text(f"Sorry, I couldn't assess that ({type(error).__name__}).{hint}")
         return
+    if result is None:
+        await message.reply_text(PASTE_INSTEAD.format(site=site_name(url)))
+        return
+    posting, assessment = result
 
     await message.reply_text(format_text(posting, assessment))
 

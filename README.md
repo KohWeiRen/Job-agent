@@ -8,14 +8,14 @@ It runs as three Docker containers on any machine with Docker: PostgreSQL, the T
 
 ```mermaid
 flowchart LR
-    A[Job boards<br/>Greenhouse] --> B[New postings<br/>deduplicated in Postgres]
+    A[Job feeds<br/>Greenhouse, Lever, Ashby,<br/>MyCareersFuture] --> B[New postings<br/>deduplicated in Postgres]
     B --> C{Hard filter<br/>no model call}
     C -- rejected --> X[Stored as rejected]
     C -- shortlisted --> D[Assess fit<br/>score, verdict, gaps]
     D --> E{Worth applying?}
     E -- apply or maybe --> F[Review graph<br/>draft resume, ask you]
     E -- skip --> G[Stored as assessed]
-    P[You paste a job<br/>into Telegram] --> D
+    P[You paste a job or its link<br/>into Telegram] --> D
     S[/search in Telegram/] --> A
 ```
 
@@ -23,6 +23,15 @@ flowchart LR
 2. **Assess**: the model scores each shortlisted posting against your evidence and returns structured JSON: eligibility to work in Singapore, a 1–10 score, a verdict, the reasons, and the gaps.
 3. **Draft and review**: for every job worth applying to (verdict apply or maybe), best score first and two at a time, a LangGraph workflow writes a tailored resume, sends you the PDF with the job summary and three buttons, and **pauses** until you answer, for minutes or days.
 4. **Paste a job** into the bot at any time to run steps 2–3 on it immediately.
+
+### Where jobs come from
+
+Only sources with a public job feed meant for programs are read; the lists are in [`jobs/boards.py`](src/lang_agent/jobs/boards.py):
+
+- **Company job boards** on Greenhouse, Lever and Ashby, the hiring systems most tech companies use: about 80 companies with Singapore jobs, from local startups and government (GovTech) to trading firms and global tech. To add one, find its board name in its careers page address (`jobs.lever.co/<board>`, `jobs.ashbyhq.com/<board>`, `boards.greenhouse.io/<board>`).
+- **MyCareersFuture**, Singapore's national job portal, through a set of searches ("software engineer", "backend engineer", ...). Singapore employers post there, from SMEs to MNCs to government agencies, so it covers the local companies that have no board above.
+
+**Links**: send the bot just a link to a job on any of these sites and it reads the job from the site's feed. **JobStreet, Indeed and LinkedIn** don't allow programs to read their pages, and Indeed retired its job API, so they aren't searched and their links aren't opened. For a job there, copy the posting's text and paste it into the bot.
 
 Each run reports its progress on Telegram: how many postings are new and passed the filter, assessment progress, how many resumes are coming, and a final summary. A scheduled run that finds nothing new stays silent.
 
@@ -73,7 +82,7 @@ Everything runs through one command, `job-agent`:
 
 | Command | What it does |
 | --- | --- |
-| `job-agent bot` | The Telegram bot: paste a job, tap the review buttons, `/search`, `/sync`, `/retry`, `/cancel`. Runs until stopped. |
+| `job-agent bot` | The Telegram bot: paste a job or send its link, tap the review buttons, `/search`, `/sync`, `/retry`, `/cancel`. Runs until stopped. |
 | `job-agent monitor` | One monitor run. With `--every-hours N` it repeats forever (this is what the Docker container runs). |
 | `job-agent sync-profile` | Refresh `evidence/` from GitHub, and from your LinkedIn export if it changed. |
 | `job-agent init-db` | Create the database tables. Optional: the bot and the monitor do it themselves. |

@@ -1,8 +1,8 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-
-import requests
+from functools import partial
+from typing import Callable
 
 from ..delivery.telegram import send_text
 from ..infrastructure.chat_models import create_chat_model
@@ -11,26 +11,46 @@ from ..infrastructure.db import open_connection, setup_database
 from ..profile.evidence import load_profile
 from ..profile.sync import sync_profile
 from .assessment import batch_assess
-from .job_feeds import fetch_greenhouse
+from .boards import ASHBY_BOARDS, GREENHOUSE_BOARDS, LEVER_BOARDS, MCF_PAGES, MCF_SEARCHES
+from .job_feeds import fetch_ashby, fetch_greenhouse, fetch_lever, fetch_mycareersfuture
 from .postings import Posting
 from .preferences import passes_filter
 from .review_runner import (DRAFT_MODEL_TIMEOUT, DRAFT_WORKERS, ReviewBusy, finish_review, make_review_context,
                             needs_finishing, next_step, should_draft)
 from .store import insert_into_postings, postings_with_status, update_posting_assessment, update_posting_status
 
-boards = ["Stripe", "Vercel", "GitLab", "GovTech"]
+FETCH_WORKERS = 8  # boards read at once; each is one request (MyCareersFuture: one per page)
+
+
+def job_sources() -> list[tuple[str, Callable[[], list[Posting]]]]:
+    """Every feed to read, as (name for the log, function that reads it). The lists are in boards.py."""
+    return ([(f"greenhouse/{board}", partial(fetch_greenhouse, board)) for board in GREENHOUSE_BOARDS]
+            + [(f"lever/{board}", partial(fetch_lever, board, name)) for board, name in LEVER_BOARDS.items()]
+            + [(f"ashby/{board}", partial(fetch_ashby, board, name)) for board, name in ASHBY_BOARDS.items()]
+            + [(f"mycareersfuture/{search}", partial(fetch_mycareersfuture, search, MCF_PAGES))
+               for search in MCF_SEARCHES])
+
+
+def read_source(source: tuple[str, Callable[[], list[Posting]]]) -> list[Posting]:
+    """One feed. A failure (site down, board renamed, unexpected data) skips only this feed."""
+    name, fetch = source
+    try:
+        return fetch()
+    except Exception as e:
+        print(f"Skipped {name}: {e!r}")
+        return []
+
 
 def fetch_postings() -> list[Posting]:
-    print("-------------Fetching greenhouse-------------")
-    postings = []
-    for board in boards:
-        try:
-            postings.extend(fetch_greenhouse(board=board))
-        except requests.RequestException as e:
-            print(f"Skipped greenhouse/{board}: {e}")
-    return postings
- 
- 
+    """Every posting on every feed, each once (two MyCareersFuture searches can find the same job)."""
+    sources = job_sources()
+    print(f"-------------Fetching {len(sources)} job feeds-------------")
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        results = list(pool.map(read_source, sources))
+    unique = {p.identity: p for postings in results for p in postings}
+    return list(unique.values())
+
+
 def try_finish_review(context, posting: Posting, assessment, status: str) -> bool:
     """Draft and send one resume, or finish one an earlier run left half done.
     A failure is printed and skips only this job. True if a resume was sent."""
@@ -70,7 +90,8 @@ def sync_profile_safely(model) -> None:
         print(f"Profile sync failed, using the evidence already saved: {e!r}")
 
 
-PROGRESS_EVERY = 25  # during a long assessment, send "Assessed N of M" every this many postings
+PROGRESS_EVERY = 25  # during a long assessment, send "Assessed N of M" at least this many postings apart
+PROGRESS_MESSAGES = 10  # and at most about this many per run, however many postings there are
 
 
 @dataclass
@@ -140,12 +161,13 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
     if to_assess:
         notify(f"Searching: {len(new_postings)} new postings, {len(shortlisted)} passed the filter. "
                f"Assessing {len(to_assess)} now; this takes about 10 seconds per posting.")
+        every = max(PROGRESS_EVERY, len(to_assess) // PROGRESS_MESSAGES)
         for done, (p, a) in enumerate(batch_assess(model=model, postings=to_assess, evidences=evidences), start=1):
             if a is not None:
                 assessed.append((p, a))
                 with open_connection() as connection:
                     update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
-            if done % PROGRESS_EVERY == 0 and done < len(to_assess):
+            if done % every == 0 and done < len(to_assess):
                 notify(f"Assessed {done} of {len(to_assess)}...")
     summary.assessed = len(assessed)
 
