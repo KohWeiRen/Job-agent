@@ -47,7 +47,7 @@ def setup_database() -> None:
     with open_connection() as connection:
         # Session-level advisory lock: blocks until no other process holds SETUP_LOCK_ID, and is
         # released automatically when this connection closes at the end of the with block.
-        connection.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK_ID,))
+        connection.execute("SELECT pg_advisory_lock(%s::bigint)", (SETUP_LOCK_ID,))
         with open_postgres_checkpointer() as checkpointer:
             checkpointer.setup()  # LangGraph's checkpoint tables; it skips steps already done
         connection.execute(SCHEMA_PATH.read_text(encoding="utf-8"))

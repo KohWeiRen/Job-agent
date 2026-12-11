@@ -14,8 +14,9 @@ from .assessment import batch_assess
 from .job_feeds import fetch_greenhouse
 from .postings import Posting
 from .preferences import passes_filter
-from .review_runner import DRAFT_MODEL_TIMEOUT, DRAFT_WORKERS, make_review_context, should_draft, start_review
-from .store import insert_into_postings, update_posting_assessment, update_posting_status
+from .review_runner import (DRAFT_MODEL_TIMEOUT, DRAFT_WORKERS, ReviewBusy, finish_review, make_review_context,
+                            needs_finishing, next_step, should_draft)
+from .store import insert_into_postings, postings_with_status, update_posting_assessment, update_posting_status
 
 boards = ["Stripe", "Vercel", "GitLab", "GovTech"]
 
@@ -30,15 +31,35 @@ def fetch_postings() -> list[Posting]:
     return postings
  
  
-def try_start_review(context, posting: Posting, assessment) -> bool:
-    """Draft and send one resume for review. A failure is printed and skips only this job."""
+def try_finish_review(context, posting: Posting, assessment, status: str) -> bool:
+    """Draft and send one resume, or finish one an earlier run left half done.
+    A failure is printed and skips only this job. True if a resume was sent."""
     try:
         print(f"Drafting resume for {posting.identity} ({posting.title})")
-        start_review(context, posting, assessment)
-        return True
+        return finish_review(context, posting, assessment, status)
+    except ReviewBusy as e:
+        print(f"Skipped {posting.identity}: {e}")  # another process has it; it will send the resume
+        return False
     except Exception as e:
         print(f"Could not draft a resume for {posting.identity}: {e!r}")
         return False
+
+
+def find_unfinished_work() -> tuple[list[Posting], list[tuple[Posting, object, str]]]:
+    """What earlier runs started but never finished, because they were cut off (a redeploy, a crash):
+
+    - postings marked "shortlisted" but never assessed;
+    - jobs worth applying to whose resume never reached you, or whose revision was cut off.
+
+    Returns (postings to assess, (posting, assessment, status) reviews to finish).
+    """
+    with open_connection() as connection:
+        rows = postings_with_status(connection, ["shortlisted", "assessed", "awaiting_review"])
+    to_assess = [p for p, _a, status in rows if status == "shortlisted"]
+    to_finish = [(p, a, status) for p, a, status in rows
+                 if status != "shortlisted" and a is not None and should_draft(a)
+                 and needs_finishing(status, next_step(p.identity))]
+    return to_assess, to_finish
 
 
 def sync_profile_safely(model) -> None:
@@ -76,8 +97,9 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
     """One monitor run: set up the database, refresh your profile, fetch new postings,
     assess them, and draft a resume for every one worth applying to.
 
-    Progress goes to Telegram as it happens. A scheduled run with nothing new stays silent;
-    /search passes quiet_when_nothing_new=False so you always get an answer.
+    It first picks up anything an earlier run left unfinished (cut off by a redeploy or a
+    crash), so no job is lost. Progress goes to Telegram as it happens. A scheduled run with
+    nothing to do stays silent; /search passes quiet_when_nothing_new=False so you always get an answer.
     """
     summary = MonitorSummary()
     setup_database()
@@ -87,6 +109,9 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
     sync_profile_safely(model)  # so a project you just pushed to GitHub is used in this run
     evidences = load_profile(DEFAULT_EVIDENCE_DIR)
     review_context = make_review_context(model, evidences)  # reads evidence/contact.json now, before any work
+
+    # Before this run marks anything, so its own new postings aren't mistaken for leftovers.
+    leftover_to_assess, leftover_to_finish = find_unfinished_work()
 
     postings = fetch_postings()
     with open_connection() as connection:
@@ -100,37 +125,44 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
                 update_posting_status(connection=connection, identity=p.identity, status="rejected")
     summary.fetched, summary.new, summary.shortlisted = len(postings), len(new_postings), len(shortlisted)
 
-    if not shortlisted:
+    if leftover_to_assess or leftover_to_finish:
+        notify(f"Picking up where an earlier run stopped: {len(leftover_to_assess)} postings to assess, "
+               f"{len(leftover_to_finish)} resumes to finish.")
+    to_assess = shortlisted + leftover_to_assess
+
+    if not to_assess and not leftover_to_finish:
         if not quiet_when_nothing_new:
             notify(f"Search done: {len(new_postings)} new postings, none passed the filter.")
         print(f"0 shortlisted, {len(new_postings)} new of {len(postings)} postings")
         return summary
 
-    notify(f"Searching: {len(new_postings)} new postings, {len(shortlisted)} passed the filter. "
-           "Assessing them now; this takes about 10 seconds per posting.")
-
     assessed = []
-    for done, (p, a) in enumerate(batch_assess(model=model, postings=shortlisted, evidences=evidences), start=1):
-        if a is not None:
-            assessed.append((p, a))
-            with open_connection() as connection:
-                update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
-        if done % PROGRESS_EVERY == 0 and done < len(shortlisted):
-            notify(f"Assessed {done} of {len(shortlisted)}...")
+    if to_assess:
+        notify(f"Searching: {len(new_postings)} new postings, {len(shortlisted)} passed the filter. "
+               f"Assessing {len(to_assess)} now; this takes about 10 seconds per posting.")
+        for done, (p, a) in enumerate(batch_assess(model=model, postings=to_assess, evidences=evidences), start=1):
+            if a is not None:
+                assessed.append((p, a))
+                with open_connection() as connection:
+                    update_posting_assessment(connection=connection, identity=p.identity, status="assessed", assessment=a)
+            if done % PROGRESS_EVERY == 0 and done < len(to_assess):
+                notify(f"Assessed {done} of {len(to_assess)}...")
     summary.assessed = len(assessed)
 
     # Every job worth applying to gets a resume: verdict apply or maybe, and not ineligible
-    # (should_draft holds even if the model forgets that eligibility "no" means skip). Best score first.
-    to_draft = sorted([(p, a) for p, a in assessed if should_draft(a)], key=lambda pa: pa[1].score, reverse=True)
+    # (should_draft holds even if the model forgets that eligibility "no" means skip).
+    # Together with the leftovers, best score first.
+    to_draft = [(p, a, "assessed") for p, a in assessed if should_draft(a)] + leftover_to_finish
+    to_draft.sort(key=lambda item: item[1].score, reverse=True)
     summary.worth_applying = len(to_draft)
-    apply_count = sum(a.verdict == "apply" for _, a in to_draft)
 
     if not to_draft:
         notify(f"Search done: assessed {len(assessed)}, none worth applying to.")
         return summary
 
+    apply_count = sum(a.verdict == "apply" for _, a, _ in to_draft)
     minutes = round(len(to_draft) * 3 / DRAFT_WORKERS)  # about 3 minutes per resume
-    notify(f"Assessed {len(assessed)}: {apply_count} apply, {len(to_draft) - apply_count} maybe. "
+    notify(f"{apply_count} apply, {len(to_draft) - apply_count} maybe. "
            f"Drafting {len(to_draft)} resumes, {DRAFT_WORKERS} at a time (about {minutes} minutes); "
            "each arrives with its buttons when ready.")
 
@@ -138,12 +170,12 @@ def run_monitor(quiet_when_nothing_new: bool = True) -> MonitorSummary:
     # flood the model provider or Telegram. Each draft is sent with Approve / Request changes /
     # Decline, then paused in Postgres until you tap a button (the bot handles the tap).
     with ThreadPoolExecutor(max_workers=DRAFT_WORKERS) as pool:
-        started = list(pool.map(lambda pa: try_start_review(review_context, *pa), to_draft))
+        started = list(pool.map(lambda item: try_finish_review(review_context, *item), to_draft))
     summary.drafted = sum(started)
 
-    failed = [p.title for (p, _), ok in zip(to_draft, started) if not ok]
+    failed = [p.title for (p, _, _), ok in zip(to_draft, started) if not ok]
     notify(f"Search done: {summary.drafted} of {len(to_draft)} resumes sent for review."
-           + (f" Failed: {'; '.join(failed)}. Paste those jobs into the chat to try again." if failed else ""))
+           + (f" Not sent: {'; '.join(failed)}. Paste those jobs into the chat to try again." if failed else ""))
 
     for p, a in assessed:
         print(f"{p.company:10} | {p.title[:50]:50} | {p.location} | {a.score} | {a.verdict}")

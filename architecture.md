@@ -179,12 +179,12 @@ Paths in this table are relative to `src/lang_agent/`.
 | `jobs/intake.py` | Turn a pasted job (text or link) into a `Posting`. |
 | `jobs/job_feeds.py` | Read job boards (Greenhouse) and translate their records into postings. |
 | `jobs/preferences.py` | The cheap hard filter that rejects postings before any model call. |
-| `jobs/store.py` | Read and write the `postings` table (insert new ones, update status and assessment). |
-| `jobs/monitor.py` | One monitor run, from profile sync to resume drafts. |
+| `jobs/store.py` | Read and write the `postings` table (insert new ones, update status and assessment, find postings by status). |
+| `jobs/monitor.py` | One monitor run: pick up unfinished work from earlier runs, then profile sync, fetch, filter, assess, and a resume for every job worth applying to, with progress on Telegram. |
 | `jobs/assessment.py` | Score a posting against the evidence: eligibility, verdict, reasons and gaps. |
 | `jobs/resume.py` | Draft a resume as structured data, check its evidence ids, render it to Markdown and a one-page PDF at the largest text size that fits. |
 | `jobs/review_graph.py` | The LangGraph review loop: draft, send for review, pause until you answer, then redraft, approve or decline. |
-| `jobs/review_runner.py` | Start, answer and retry review runs, with the Postgres checkpointer. Used by the bot and the monitor. |
+| `jobs/review_runner.py` | Start, answer, retry and finish review runs, with the Postgres checkpointer. Every run first claims a per-job advisory lock, so two processes never work on one job. `finish_review` continues runs that a redeploy or crash cut off. |
 | `profile/evidenceSchema.py` | The evidence records: projects, experience, education and certifications. |
 | `profile/evidence.py` | Load and save the evidence files in `evidence/`. |
 | `profile/sync.py` | Refresh evidence from every configured source. |

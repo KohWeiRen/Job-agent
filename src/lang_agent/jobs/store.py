@@ -47,3 +47,22 @@ def update_posting_assessment(connection,
                                 Jsonb(assessment.model_dump()), 
                                 identity))
 
+
+
+def postings_with_status(connection, statuses: list[str]) -> list[tuple[Posting, Assessment | None, str]]:
+    """Every posting whose status is one of statuses, rebuilt as a Posting, with its saved
+    assessment (None if it has none yet) and its status. Used to find unfinished work."""
+    rows = connection.execute("""
+                              SELECT identity, source, company, title, url, location, description,
+                                     assessment, status
+                              FROM postings
+                              WHERE status = ANY(%s)
+                              ORDER BY score DESC NULLS LAST, first_seen
+                              """, (statuses,)).fetchall()
+    found = []
+    for identity, source, company, title, url, location, description, assessment, status in rows:
+        external_id = identity.split(":", 1)[1]  # identity is "source:external_id"
+        posting = Posting(source=source, external_id=external_id, company=company, title=title,
+                          url=url, location=location, description=description)
+        found.append((posting, Assessment.model_validate(assessment) if assessment else None, status))
+    return found

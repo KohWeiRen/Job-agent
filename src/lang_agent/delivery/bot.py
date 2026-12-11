@@ -29,8 +29,8 @@ from ..jobs.assessment import Assessment, assess
 from ..jobs.intake import posting_from_text
 from ..jobs.monitor import run_monitor
 from ..jobs.postings import Posting
-from ..jobs.review_runner import (DRAFT_MODEL_TIMEOUT, answer_review, make_review_context, retry_review,
-                                  should_draft, start_review, waiting_review)
+from ..jobs.review_runner import (DRAFT_MODEL_TIMEOUT, ReviewBusy, answer_review, make_review_context,
+                                  retry_review, should_draft, start_review, waiting_review)
 from ..jobs.store import insert_into_postings, update_posting_assessment
 from ..profile.evidence import load_profile
 from ..profile.sync import sync_profile
@@ -261,6 +261,11 @@ async def run_review_step(message, context: ContextTypes.DEFAULT_TYPE, identity:
         await asyncio.to_thread(step, *args)
         context.user_data.pop(FAILED, None)
         return True
+    except ReviewBusy:
+        # Not a failure: a search (here or in the monitor) is drafting this job right now.
+        await message.reply_text("A search is working on this job right now; its resume will arrive "
+                                 "with buttons when ready. Try again after that.")
+        return False
     except Exception as error:
         print(f"Review step {step.__name__} failed for {identity}: {error!r}")
         context.user_data[FAILED] = identity

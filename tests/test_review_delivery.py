@@ -249,3 +249,17 @@ def test_a_failed_step_can_be_retried(calls):
 
     assert fake.retries == [IDENTITY]
     assert bot.FAILED not in context.user_data
+
+
+def test_a_tap_on_a_job_a_search_is_drafting_says_so(calls, monkeypatch):
+    calls()
+
+    def busy(context, identity, action, feedback=None):
+        raise bot.ReviewBusy(identity)
+    monkeypatch.setattr(bot, "answer_review", busy)
+    context = make_context()
+
+    query = tap(f"approve|1|{IDENTITY}", context)
+
+    assert "A search is working on this job right now" in last_reply(query.message)
+    assert bot.FAILED not in context.user_data                     # not a failure, so nothing to /retry

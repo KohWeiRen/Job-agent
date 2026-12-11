@@ -51,6 +51,8 @@ flowchart LR
 - **Side effects before the pause**: on resume, LangGraph re-runs the interrupted node from its start. Sending the Telegram message therefore lives in its own node (`send_for_review`) before `review`, so it is never sent twice.
 - **Tools without saving them**: the model, the evidence and the Telegram sender are passed in as the graph's runtime **context** (`ReviewContext`), not stored in the state.
 - **Recovering from failures**: if a step fails (for example a model timeout), the checkpoint keeps the last good state, and `/retry` in the bot continues with `invoke(None)`.
+- **Surviving restarts**: every monitor run first looks for work an earlier run left unfinished (a redeploy or crash mid-run): postings never assessed, resumes never sent, and revisions cut off. A review that was cut off continues from its last saved step with `invoke(None)`, keeping your feedback; one that never started is started.
+- **One worker per job**: every graph run first takes a per-job Postgres advisory lock, so the bot and the monitor never work on the same job at once. The lock belongs to a database connection, so a process that dies releases it automatically.
 
 ### Where the data lives
 
@@ -183,7 +185,9 @@ git pull
 docker compose up -d --build
 ```
 
-The database, `evidence/` and `resumes/` are kept.
+The database, `evidence/` and `resumes/` are kept, and so is every review waiting for you: its buttons keep working, because the paused run lives in PostgreSQL, not in the container. Deploying in the middle of a run is safe too: the restarted monitor picks up what was cut off.
+
+To keep waiting reviews loadable, change the code by **adding**, not renaming or removing: new graph nodes and optional fields are fine, but renaming a node, removing a field from `Posting`, `Assessment` or `ReviewState`, adding a required field, or changing the button format breaks reviews saved before the change.
 
 ### Backups and moving the database
 
